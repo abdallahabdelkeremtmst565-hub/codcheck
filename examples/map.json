@@ -1,0 +1,40 @@
+{
+  "_note": "Column names are EXAMPLES. Every courier and store names its columns differently, so set these to the headers in your own files.",
+  "orders": {
+    "id": "waybill",
+    "total": "cod_amount",
+    "status": "store_status",
+    "zone": "city"
+  },
+  "statement": {
+    "ref": "shipment_no",
+    "collected": "collected",
+    "status": "status",
+    "shipping_fee": "shipping_fee",
+    "cod_fee": "cod_fee",
+    "net": "net_transfer"
+  },
+  "store_delivered_statuses": [
+    "delivered",
+    "تم التسليم"
+  ],
+  "sent_statuses": [
+    "shipped",
+    "delivered",
+    "تم الشحن",
+    "تم التسليم"
+  ],
+  "delivered_statuses": [
+    "delivered",
+    "تم التسليم"
+  ],
+  "returned_statuses": [
+    "returned",
+    "مرتجع"
+  ],
+  "cancelled_statuses": [
+    "cancelled",
+    "ملغي"
+  ],
+  "tolerance": "0.01"
+}

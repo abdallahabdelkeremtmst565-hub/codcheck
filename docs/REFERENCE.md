@@ -37,7 +37,7 @@ See the table in the README. `money_at_stake` is the amount for that row: the or
 
 ## Safety
 
-- Size limits: 50 MB file, 100 MB per unzipped xlsx part (counted on real bytes), 200,000 rows, 5,000,000 cells, 1,000 columns. XML with a DOCTYPE or entity declaration is refused. Files are streamed.
+- Size limits: 50 MB file, 100 MB per unzipped xlsx part (counted on real bytes), 200,000 rows, 3,000,000 cells, 200 MB of cell text, 1,000 columns. XML with a DOCTYPE or entity declaration is refused. Files are streamed.
 - Output cells that start with `=`, `+`, `-` or `@` (not plain numbers) get an apostrophe so a spreadsheet does not run them. `--raw` turns this off.
 - Untrusted values in messages and details are cut to 200 characters.
 - Inputs: CSV (UTF-8, UTF-16 with BOM, Windows-1256; comma, semicolon or tab) and xlsx (first tab in workbook order). The output folder must not contain the input files, and symlinks/hard links on output paths are refused.

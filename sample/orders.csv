@@ -1,0 +1,70 @@
+﻿waybill,order_date,city,cod_amount,store_status
+BW5001,2026-11-21,Giza,1132.29,delivered
+BW5002,2026-11-26,Alexandria,1275.89,delivered
+BW5003,2026-11-06,Delta,2048.46,delivered
+BW5004,2026-11-01,Upper Egypt,1389.74,returned
+BW5005,2026-11-14,Cairo,1021.96,delivered
+BW5006,2026-11-08,Cairo,490.57,returned
+BW5007,2026-11-24,Giza,1780.71,delivered
+BW5008,2026-11-11,Delta,1597.34,delivered
+BW5009,2026-11-21,Upper Egypt,1319.25,delivered
+BW5010,2026-11-27,Alexandria,204.58,delivered
+BW5011,2026-11-15,Cairo,443.46,delivered
+BW5012,2026-11-13,Giza,1447.21,delivered
+BW5013,2026-11-02,Delta,505.08,delivered
+BW5014,2026-11-03,Delta,2184.83,delivered
+BW5015,2026-11-22,Giza,640.12,returned
+BW5016,2026-11-04,Upper Egypt,2473.73,delivered
+BW5017,2026-11-13,Upper Egypt,1269.36,returned
+BW5018,2026-11-18,Giza,951.89,delivered
+BW5019,2026-11-17,Delta,836.17,delivered
+BW5020,2026-11-13,Delta,897.19,delivered
+BW5021,2026-11-06,Alexandria,213.06,delivered
+BW5022,2026-11-18,Delta,156.66,delivered
+BW5023,2026-11-19,Upper Egypt,1908.21,delivered
+BW5024,2026-11-04,Upper Egypt,898.81,delivered
+BW5025,2026-11-12,Giza,1723.74,delivered
+BW5026,2026-11-10,Alexandria,964.54,delivered
+BW5027,2026-11-27,Giza,392.69,delivered
+BW5028,2026-11-06,Giza,1975.99,delivered
+BW5029,2026-11-08,Cairo,1738.37,delivered
+BW5030,2026-11-24,Delta,2306.79,delivered
+BW5031,2026-11-16,Upper Egypt,183.52,delivered
+BW5032,2026-11-08,Upper Egypt,1032.57,delivered
+BW5033,2026-11-26,Giza,1470.27,delivered
+BW5034,2026-11-02,Delta,1968.70,delivered
+BW5035,2026-11-22,Alexandria,272.61,delivered
+BW5036,2026-11-06,Alexandria,231.69,delivered
+BW5037,2026-11-21,Delta,313.21,delivered
+BW5038,2026-11-24,Giza,2461.10,delivered
+BW5039,2026-11-21,Delta,266.09,delivered
+BW5040,2026-11-01,Upper Egypt,2291.90,delivered
+BW5041,2026-11-26,Giza,2263.68,delivered
+BW5042,2026-11-25,Giza,2221.41,delivered
+BW5043,2026-11-16,Delta,1288.48,returned
+BW5044,2026-11-09,Alexandria,476.17,delivered
+BW5045,2026-11-13,Giza,1955.40,delivered
+BW5046,2026-11-09,Giza,2391.84,delivered
+BW5047,2026-11-28,Upper Egypt,916.50,delivered
+BW5048,2026-11-13,Upper Egypt,1139.58,delivered
+BW5049,2026-11-13,Giza,463.81,delivered
+BW5050,2026-11-15,Cairo,588.70,delivered
+BW5051,2026-11-21,Giza,318.94,delivered
+BW5052,2026-11-11,Alexandria,447.34,delivered
+BW5053,2026-11-20,Delta,1310.59,delivered
+BW5054,2026-11-13,Giza,576.70,returned
+BW5055,2026-11-25,Giza,1818.44,delivered
+BW5056,2026-11-28,Cairo,1569.16,delivered
+BW5057,2026-11-13,Cairo,2008.20,delivered
+BW5058,2026-11-25,Delta,2181.49,delivered
+BW5059,2026-11-08,Upper Egypt,561.95,delivered
+BW5060,2026-11-11,Alexandria,2415.40,delivered
+BW5101,2026-11-29,Cairo,900.00,delivered
+BW5102,2026-11-29,Giza,700.00,shipped
+BW5103,2026-11-29,Cairo,1000.00,delivered
+BW5104,2026-11-29,Delta,600.00,delivered
+BW5105,2026-11-29,Alexandria,1200.00,delivered
+BW5106,2026-11-29,Cairo,500.00,delivered
+BW5107,2026-11-29,Giza,800.00,delivered
+BW5108,2026-11-29,Cairo,400.00,delivered
+BW5110,2026-11-29,Cairo,300.00,cancelled

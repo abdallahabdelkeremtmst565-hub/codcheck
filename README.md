@@ -47,7 +47,7 @@ The sample is invented: 69 orders and 68 statement lines, and the check lists 10
 3. Optional: copy `examples/rates.json` and write your contract shipping fee per zone, to get the fee check.
 4. Run the command with your files. Read `findings.csv`.
 
-Shipments are matched on the digits of the waybill/order number, so `BW0012`, `12` and Arabic digits match.
+Shipments are matched on the waybill/order number with Arabic digits normalised and letters kept, so `BW0012` matches `BW12` but never `ZX12` or a bare `12`. Two different spellings of one key inside one file are flagged `ambiguous_ref`. A statement with no mapped `cod_fee` column makes the net check assume 0 and the summary says so.
 
 ## Evidence this is a real problem
 

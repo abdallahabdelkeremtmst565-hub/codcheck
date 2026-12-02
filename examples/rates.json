@@ -1,0 +1,10 @@
+{
+  "_note": "Invented example rates, replace with the fees in your contract.",
+  "shipping_fee_by_zone": {
+    "Cairo": 35,
+    "Giza": 35,
+    "Alexandria": 45,
+    "Delta": 50,
+    "Upper Egypt": 65
+  }
+}

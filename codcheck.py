@@ -11,7 +11,7 @@ import argparse, contextlib, csv, io, json, os, re, sys, zipfile, posixpath, zli
 import xml.etree.ElementTree as ET
 from decimal import Decimal, InvalidOperation
 
-__version__ = "0.1.9"
+__version__ = "0.1.15"
 ROW = "\x00row"  # row-number key: a header cannot contain NUL, so no user column can collide
 AR = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
 NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main",
@@ -34,6 +34,7 @@ MAX_FILE_MB = 50        # size of the file on disk
 MAX_PART_MB = 100       # decompressed size of any one part inside an .xlsx
 MAX_ROWS = 200000       # data rows per file
 MAX_CELLS = 3000000     # rows x columns
+WARNINGS = []           # notes about the files just read (shown on screen and in summary.md)
 MAX_DATA_MB = 200       # total text in all cells of one file (memory budget)
 MAX_COLS = 1000
 MAX_SHARED_STRINGS = 1000000
@@ -141,6 +142,7 @@ def _first_sheet(z, names, path):
 
 def iter_xlsx(path):
     """Yield rows (lists of str) from the first sheet, with size caps and clean errors."""
+    nof = 0
     try:
         z = zipfile.ZipFile(path)
     except (zipfile.BadZipFile, OSError):
@@ -178,6 +180,8 @@ def iter_xlsx(path):
                             val = "".join(x.text or "" for x in c.iter("{%s}t" % NS["m"]))
                         elif v is None:
                             val = ""
+                            if c.find("m:f", NS) is not None:
+                                nof += 1   # a formula the file never calculated: its value is unknown, not empty
                         elif t == "s":
                             idx = int(v.text)
                             if idx < 0 or idx >= len(ss):
@@ -192,6 +196,8 @@ def iter_xlsx(path):
                         pos = i + 1
                     r.clear()
                     yield row
+            if nof and (msg := f"{clip(path, 80)}: {nof} formula cell(s) have no saved result (the file was never calculated in Excel), so they are blank here and their value is unknown. Open the file in Excel, save it, and run again.") not in WARNINGS:
+                WARNINGS.append(msg)
     except UserError:
         raise
     except (ET.ParseError, ValueError, KeyError, IndexError, TypeError, AttributeError,
@@ -322,15 +328,53 @@ def need(header, name, what, path):
 
 
 # ---------- value helpers ----------
+_CUR = {"egp", "le", "l.e", "l.e.", "sar", "sr", "usd", "aed", "eur", "gbp", "kwd", "qar", "bhd", "omr", "jod",
+        "\u062c\u0646\u064a\u0647", "\u062c.\u0645", "\u062c.\u0645.", "\u0631.\u0633", "\u0631.\u0633.", "\u0631\u064a\u0627\u0644",
+        "\u062f\u0631\u0647\u0645", "\u062f.\u0625"}
+_LAB = r"[^\W\d_]+(?:\.[^\W\d_]+)*\.?"
+_SP = "[ \u202f\u2009\u00a0]"
+_WHOLE = re.compile(r"^(?:(?P<pre>" + _LAB + r")\s*)?(?P<open>[-(]?)\s*(?P<num>\d{1,3}(?:" + _SP + r"\d{3})+(?P<dec>[.,]\d{1,2})?)\s*\)?(?:\s*(?P<post>" + _LAB + r"))?$")
+
+
+def _join_groups(s):
+    """Join space-grouped thousands ("1 234,50", "EGP 1 234") only when the whole cell is that one number plus
+    at most one known currency label. Anything else ("#12 150", "12 100 pcs", "Qty 2 100") stays as separate
+    numbers and is unreadable. A bare group with no label and no decimals whose first group has 2-3 digits
+    ("100 200", "10 100") is ambiguous with two numbers, so it is also left unreadable."""
+    m = _WHOLE.match(s.strip())
+    if not m:
+        return s
+    labs = [x for x in (m.group("pre"), m.group("post")) if x]
+    if len(labs) > 1 or any(x.lower() not in _CUR for x in labs):
+        return s
+    first = re.match(r"\d+", m.group("num")).group(0)
+    if not labs and not m.group("dec") and len(first) > 1:
+        return s
+    return m.group(0).replace(m.group("num"), re.sub(_SP, "", m.group("num")))
+
+
 def num(s):
     """Parse a money-like string. Returns Decimal or None.
-    "(500)" is negative; the Unicode minus (U+2212) and dashes are read as "-"."""
+    "(500)" is negative; the Unicode minus (U+2212) and dashes are read as "-".
+    One currency label is ignored ("EGP 100", "100 \u062c.\u0645", "EGP.1000"); a cell holding two
+    separate numbers ("Qty 2 Total 100", "1 \u062c.\u0645 000") is unreadable and returns None, never a guess."""
     if s is None:
         return None
     s = str(s).translate(AR).strip()
+    if re.search(r"\d\s*[^\d\s.,()+-]\s*[+-]?\s*\d|0[xX]|_", s):
+        return None   # any letter or symbol between digits ("1e3", fullwidth "1ｅ3", Cyrillic "1е3", "2\u00d7 3", "0x10") or "_" ("1_000") is not a money amount
     s = s.replace("\u2212", "-").replace("\u2012", "-").replace("\u2013", "-").replace("\u2014", "-")
     neg = bool(re.match(r"^[^\d()]*\(.*\)[^\d()]*$", s))
-    s = re.sub(r"[^\d.,\-]", "", s)
+    if re.search(r"(?<![^\W\d_])(?:CR|DR)(?![^\W\d_])", s, re.I):
+        return None   # any credit/debit marker ("50 CR", "CR 50") changes the sign: unreadable, not guessed
+    s = _join_groups(s)
+    s = re.sub(r"[^\W\d_]+(?:\.[^\W\d_]+)*\.?", " ", s)  # label runs: letters with attached . or , ("EGP.", "\u0631.\u0633")
+    s = re.sub(r"[^\d\s.,()+-]", " ", s)            # any other stray symbol
+    neg = neg or "-" in s
+    toks = [t for t in s.split() if re.search(r"\d", t)]
+    if len(toks) != 1:
+        return None   # zero or two-plus separate numbers: unreadable
+    s = toks[0].replace("(", "").replace(")", "").lstrip("+")
     if not s or s in "-.,":
         return None
     if "," in s and "." in s:
@@ -398,6 +442,11 @@ KINDS = ["missing_reference", "duplicate_order", "ambiguous_ref", "cancelled_but
 D0 = Decimal("0")
 
 
+def _bad(raw):
+    """Why an amount cell could not be used: a blank is unknown, never treated as 0."""
+    return "is blank, so its value is unknown (not treated as 0)" if not str(raw).strip() else "is not a number"
+
+
 def _words(lst):
     return {str(x).strip().lower() for x in lst}
 
@@ -457,6 +506,7 @@ def recon(a):
             if not v.is_finite() or v < 0:
                 raise UserError(f'rates file {a.rates}: fee for zone "{clip(z, 60)}" must be a number of zero or more')
 
+    del WARNINGS[:]
     oh, orders = read_table(a.orders)
     sh, lines = read_table(a.statement)
     need(oh, oc["id"], "order id or waybill number", a.orders)
@@ -470,6 +520,7 @@ def recon(a):
 
     F = []
     notes = {}
+    unsure = set()   # keys whose rows cannot be told apart: reported, never calculated against a guess
     by_order, dup_orders, by_line, raws_o, raws_l = {}, [], {}, {}, {}
     for o in orders:
         if not o[oc["id"]].strip():
@@ -478,7 +529,8 @@ def recon(a):
         k = key(o[oc["id"]])
         raws_o.setdefault(k, set()).add(o[oc["id"]].strip())
         if k in by_order:
-            dup_orders.append(("duplicate_order", o, None, f"same id as order row {by_order[k][ROW]}, this row was not checked"))
+            dup_orders.append(("duplicate_order", o, None, f"same id as order row {by_order[k][ROW]}, amounts for this id were not checked"))
+            unsure.add(k)
         else:
             by_order[k] = o
     for ln in lines:
@@ -492,10 +544,12 @@ def recon(a):
     # two ways, maybe two different ones. Flag it; cross-file spelling differences are normal.
     for k, rs in raws_o.items():
         if len(rs) > 1:
+            unsure.add(k)
             dup_orders.append(("ambiguous_ref", by_order.get(k), None,
                                "different order references land on one key: " + ", ".join(sorted(rs)[:4])))
     for k, rs in raws_l.items():
         if len(rs) > 1:
+            unsure.add(k)
             dup_orders.append(("ambiguous_ref", None, (by_line.get(k) or [None])[0],
                                "different statement references land on one key: " + ", ".join(sorted(rs)[:4])))
 
@@ -529,7 +583,7 @@ def recon(a):
             continue
         ot = num(o[oc["total"]])
         if ot is None:
-            add("unreadable_amount", o, None, f'order amount "{clip(o[oc["total"]])}" is not a number')
+            add("unreadable_amount", o, None, f'order amount "{clip(o[oc["total"]])}" {_bad(o[oc["total"]])}')
         if not got:
             if st in store_sent or st in store_deliv:
                 add("delivered_not_paid" if st in store_deliv else "missing_from_statement", o, None,
@@ -538,12 +592,15 @@ def recon(a):
             continue
         if len(got) > 1:
             add("duplicate_line", o, got[0], f"{len(got)} statement lines for one shipment (rows "
-                + ", ".join(str(g["\x00row"]) for g in got) + ")")
+                + ", ".join(str(g["\x00row"]) for g in got) + "); amounts were not checked, decide which line is right first")
+            unsure.add(k)
+        if k in unsure:
+            continue   # several candidates: do not calculate against the first one
         for ln in got[:1]:
             cs = stat(ln)
             col = num(ln[sc_["collected"]])
             if col is None:
-                add("unreadable_amount", o, ln, f'collected "{clip(ln[sc_["collected"]])}" is not a number')
+                add("unreadable_amount", o, ln, f'collected "{clip(ln[sc_["collected"]])}" {_bad(ln[sc_["collected"]])}')
                 continue
             if cs in c_ret and st in store_deliv:
                 add("status_conflict", o, ln, "store says delivered, courier says returned", ot or D0)
@@ -566,11 +623,13 @@ def recon(a):
                     notes[z] = notes.get(z, 0) + 1
                 elif fee > rates[z] + tol:
                     add("fee_above_rate", o, ln, f'zone "{clip(z, 60)}": fee {fee}, contract rate {rates[z]}', fee - rates[z])
-            if sc_.get("net") and sc_.get("shipping_fee"):
+            if sc_.get("net") and sc_.get("shipping_fee") and sc_.get("cod_fee"):
                 net = num(ln[sc_["net"]])
-                cod_raw = _get(ln, sc_.get("cod_fee")).strip() if sc_.get("cod_fee") else ""
-                cod = num(cod_raw) if cod_raw else D0
-                if cod is None:
+                cod_raw = _get(ln, sc_.get("cod_fee")).strip()
+                cod = num(cod_raw) if cod_raw else None
+                if cod is None and not cod_raw:
+                    pass   # blank COD fee is unknown, not 0: no net check for this line
+                elif cod is None:
                     add("unreadable_amount", o, ln, f'cod fee "{clip(cod_raw)}" is not a number, net check skipped')
                 elif net is not None and fee is not None and cs in c_deliv and abs(net - (col - fee - cod)) > tol:
                     add("net_mismatch", o, ln, f"collected {col} - fees {fee + cod} = {col - fee - cod}, statement net {net}",
@@ -596,8 +655,10 @@ def recon(a):
     if not rates:
         lines_ += ["Note: no rate card given, so fees were not compared with your contract.", ""]
     if sc_.get("net") and sc_.get("shipping_fee") and not sc_.get("cod_fee"):
-        lines_ += ["Note: no COD-fee column was mapped, so the net check assumes the COD fee is 0. "
-                   "Map cod_fee if your statement has one, or net_mismatch rows may be false.", ""]
+        lines_ += ["Note: no COD-fee column was mapped, so the net check was skipped (it cannot be done without the COD fee). "
+                   "Map cod_fee if your statement has one to turn it on.", ""]
+    for w in WARNINGS:
+        lines_ += ["Warning: " + w, ""]
     lines_ += ["| finding | rows | money involved |", "|---|---|---|"]
     for k in KINDS:
         if k in counts:
@@ -609,6 +670,8 @@ def recon(a):
                "This lists differences only. Check each row with the courier before claiming anything.", ""]
     with _open_out(os.path.join(a.out, "summary.md"), encoding="utf-8") as f:
         f.write("\n".join(lines_))
+    for w in WARNINGS:
+        print("warning:", w, file=sys.stderr)
     print("\n".join(lines_))
     return F
 

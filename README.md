@@ -55,6 +55,7 @@ Public guides describing the same checks: wesell.world/guides/shipping-settlemen
 
 ## Be careful with
 
+- When a reference lands on one key from different spellings, or an order has several statement lines, the row is flagged and its amounts are NOT calculated against a guessed first line. A blank amount is unknown, never 0. The net check needs the `cod_fee` column mapped and is skipped without it. A formula with no saved result (file never calculated in Excel) gives a warning in the summary.
 - The first sheet of an .xlsx is found through the workbook's own tab list. If that cannot be resolved the file is refused, never guessed.
 - Built and tested on invented data only. Real courier statements differ: check the first result by hand on a few rows.
 - Amounts are compared as given. No VAT, no partial deliveries, no multi-parcel orders.

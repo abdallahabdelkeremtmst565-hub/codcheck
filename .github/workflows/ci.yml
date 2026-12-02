@@ -2,12 +2,9 @@ name: tests
 on:
   push:
   pull_request:
-permissions:
-  contents: read
-
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
@@ -20,4 +17,4 @@ jobs:
       - name: worked example still matches
         run: |
           python codcheck.py recon --orders sample/orders.csv --statement sample/courier_statement.csv --map examples/map.json --rates examples/rates.json --out /tmp/r
-          diff -r --strip-trailing-cr /tmp/r examples/output
+          diff -r /tmp/r examples/output

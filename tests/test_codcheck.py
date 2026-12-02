@@ -389,12 +389,102 @@ class WorkedExample(unittest.TestCase):
         d = tempfile.mkdtemp()
         run(d, S("sample/orders.csv"), S("sample/courier_statement.csv"))
         for f in ("findings.csv", "summary.md"):
-            self.assertEqual(Path(d, f).read_bytes().replace(b"\r\n", b"\n"), Path(S("examples/output"), f).read_bytes().replace(b"\r\n", b"\n"), f)  # CRLF-normalized: the GitHub web editor stores LF
+            self.assertEqual(Path(d, f).read_bytes(), Path(S("examples/output"), f).read_bytes(), f)
 
     def test_readme_numbers(self):
         txt = Path(S("README.md")).read_text(encoding="utf-8")
         for needle in ("69 orders and 68 statement lines", "10 rows"):
             self.assertIn(needle, txt)
+
+
+class Round4(unittest.TestCase):
+    MAP = {"orders": {"id": "id", "total": "total", "status": "st"},
+           "statement": {"ref": "ref", "collected": "col", "status": "s", "shipping_fee": "fee", "cod_fee": "cod", "net": "net"}}
+
+    def _go(self, orders, stmt, mp=None):
+        import json
+        d = tempfile.mkdtemp()
+        o, s_, m = d + "/o.csv", d + "/s.csv", d + "/m.json"
+        Path(o).write_text(orders, encoding="utf-8"); Path(s_).write_text(stmt, encoding="utf-8")
+        Path(m).write_text(json.dumps(mp or self.MAP), encoding="utf-8")
+        out = d + "/out"
+        rc = cc.main(["recon", "--orders", o, "--statement", s_, "--map", m, "--out", out])
+        with open(out + "/findings.csv", encoding="utf-8-sig") as f:
+            rows = list(csv.DictReader(f))
+        return rc, rows, Path(out, "summary.md").read_text(encoding="utf-8")
+
+    def test_ambiguous_ref_is_flagged_not_calculated(self):
+        rc, rows, _ = self._go("id,total,st\nINV-001-002,100,delivered\n",
+                               "ref,col,s,fee,cod,net\nINV-1-2,40,delivered,5,1,34\nINV-001-002,100,delivered,5,1,94\n")
+        kinds = {r["finding"] for r in rows}
+        self.assertIn("ambiguous_ref", kinds)
+        self.assertFalse(kinds & {"short_collection", "over_collection", "net_mismatch", "fee_above_rate"}, rows)
+
+    def test_duplicate_lines_not_calculated_against_first(self):
+        rc, rows, _ = self._go("id,total,st\nA1,100,delivered\n",
+                               "ref,col,s,fee,cod,net\nA1,40,delivered,5,1,34\nA1,100,delivered,5,1,94\n")
+        kinds = {r["finding"] for r in rows}
+        self.assertIn("duplicate_line", kinds)
+        self.assertNotIn("short_collection", kinds)
+
+    def test_blank_collected_is_unknown_not_zero(self):
+        rc, rows, _ = self._go("id,total,st\nA1,100,delivered\n", "ref,col,s,fee,cod,net\nA1,,delivered,5,1,94\n")
+        r = [x for x in rows if x["finding"] == "unreadable_amount"]
+        self.assertEqual(len(r), 1)
+        self.assertIn("unknown", r[0]["detail"])
+        self.assertNotIn("short_collection", {x["finding"] for x in rows})
+
+    def test_unmapped_cod_fee_gives_no_false_net_mismatch(self):
+        mp = {"orders": self.MAP["orders"], "statement": {k: v for k, v in self.MAP["statement"].items() if k != "cod_fee"}}
+        rc, rows, summary = self._go("id,total,st\nA1,100,delivered\n", "ref,col,s,fee,net\nA1,100,delivered,5,90\n", mp)
+        self.assertNotIn("net_mismatch", {x["finding"] for x in rows})
+        self.assertIn("net check was skipped", summary)
+
+    def test_blank_cod_fee_is_unknown_not_zero(self):
+        rc, rows, _ = self._go("id,total,st\nA1,100,delivered\n", "ref,col,s,fee,cod,net\nA1,100,delivered,5,,90\n")
+        self.assertNotIn("net_mismatch", {x["finding"] for x in rows})
+
+    def test_uncached_formula_warns_in_summary(self):
+        d = tempfile.mkdtemp(); p = d + "/o.xlsx"
+        ns = "xmlns='http://schemas.openxmlformats.org/spreadsheetml/2006/main'"
+        sheet = (f"<worksheet {ns}><sheetData><row r='1'><c r='A1' t='inlineStr'><is><t>id</t></is></c><c r='B1' t='inlineStr'><is><t>total</t></is></c><c r='C1' t='inlineStr'><is><t>st</t></is></c></row>"
+                 "<row r='2'><c r='A2' t='inlineStr'><is><t>A1</t></is></c><c r='B2'><f>50*2</f></c><c r='C2' t='inlineStr'><is><t>delivered</t></is></c></row></sheetData></worksheet>")
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("xl/worksheets/sheet1.xml", sheet)
+        import json
+        s_, m, out = d + "/s.csv", d + "/m.json", d + "/out"
+        Path(s_).write_text("ref,col,s,fee,cod,net\nA1,100,delivered,5,1,94\n", encoding="utf-8")
+        Path(m).write_text(json.dumps(self.MAP), encoding="utf-8")
+        self.assertEqual(cc.main(["recon", "--orders", p, "--statement", s_, "--map", m, "--out", out]), 0)
+        self.assertIn("no saved result", Path(out, "summary.md").read_text(encoding="utf-8"))
+
+
+class NumForms(unittest.TestCase):
+    _num = staticmethod(cc.num)
+    def test_exponent_hex_underscore_are_unreadable(self):
+        for bad in ("1e3", "1E+03", "1e-2", "0x10", "0X1F", "1_000", "5 e 3", "1\uff453", "1\u04353", "2\u00d7 3"):
+            self.assertIsNone(cc.num(bad), bad)
+
+    def test_label_strip_and_single_number(self):
+        from decimal import Decimal
+        # label punctuation and one label are fine
+        for good, want in (("EGP. 100", "100"), ("EGP.1000", "1000"), ("100 \u062c.\u0645", "100"),
+                           ("SAR 1,234.50", "1234.50"), ("1\u00a0234,50", "1234.50"), ("1.234,50", "1234.50"),
+                           ("Total: 100", "100"), ("\u22125", "-5")):
+            self.assertEqual(self._num(good), Decimal(want), good)
+        # two separate numbers are unreadable, never merged or guessed
+        for bad in ("Qty 2 Total 100", "1 \u062c.\u0645 000", "5 - 3", "1 23", "Qty 2 100", "12 3 4", "50 CR", "50 DR", "50 cr.", "CR 50", "(50 CR)", "#12 150", "100 200", "10 100", "12 100 pcs", "EGP 1 234 SAR"):
+            self.assertIsNone(self._num(bad), bad)
+        # space-grouped thousands read as one number
+        for good, want in (("1 000", "1000"), ("1 234,50", "1234.50"), ("12 345,67", "12345.67"), ("1 234 567,89", "1234567.89"),
+                           ("EGP 1 234", "1234"), ("1\u202f234", "1234"), ("1\u2009234", "1234"), ("1 234,50 \u0631.\u0633", "1234.50"),
+                           ("\u0661 \u0662\u0663\u0664", "1234")):
+            self.assertEqual(self._num(good), Decimal(want), good)
+
+    def test_currency_labels_and_normal_amounts_still_read(self):
+        from decimal import Decimal
+        for good, want in (("EGP 100", "100"), ("100 EGP", "100"), ("1,234.50", "1234.50"), ("LE 75.5", "75.5"), ("(500)", "-500"), ("٣٥٠", "350")):
+            self.assertEqual(cc.num(good), Decimal(want), good)
 
 
 class CiPinned(unittest.TestCase):

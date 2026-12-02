@@ -55,6 +55,7 @@ Public guides describing the same checks: wesell.world/guides/shipping-settlemen
 
 ## Be careful with
 
+- The first sheet of an .xlsx is found through the workbook's own tab list. If that cannot be resolved the file is refused, never guessed.
 - Built and tested on invented data only. Real courier statements differ: check the first result by hand on a few rows.
 - Amounts are compared as given. No VAT, no partial deliveries, no multi-parcel orders.
 - The money column is per row and is not summed across findings, because one order can appear under more than one finding.

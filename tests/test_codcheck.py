@@ -65,8 +65,71 @@ class Sample(unittest.TestCase):
     def test_arabic_digits_and_prefix_match(self):
         d = tempfile.mkdtemp()
         Path(d + "/o.csv").write_text("waybill,order_date,city,cod_amount,store_status\nBW٠٠١٢,x,Cairo,\u0661\u0662\u0663\u066b\u0665\u0660,delivered\n", encoding="utf-8")
-        Path(d + "/s.csv").write_text("shipment_no,status,collected,shipping_fee,cod_fee,net_transfer\n12,delivered,123.50,35,1.24,87.26\n", encoding="utf-8")
+        Path(d + "/s.csv").write_text("shipment_no,status,collected,shipping_fee,cod_fee,net_transfer\nBW12,delivered,123.50,35,1.24,87.26\n", encoding="utf-8")
         self.assertEqual(run(d, d + "/o.csv", d + "/s.csv"), 0)
+        self.assertEqual(rd(d + "/findings.csv"), [])
+
+    def test_different_prefixes_never_merge(self):
+        # Pally: AB12 and ZX12 both became "12". A different-prefix line must not match.
+        d = tempfile.mkdtemp()
+        Path(d + "/o.csv").write_text("waybill,order_date,city,cod_amount,store_status\nAB12,x,Cairo,100,delivered\n", encoding="utf-8")
+        Path(d + "/s.csv").write_text("shipment_no,status,collected,shipping_fee,cod_fee,net_transfer\nZX12,delivered,100,35,1,64\n", encoding="utf-8")
+        self.assertEqual(run(d, d + "/o.csv", d + "/s.csv"), 0)
+        kinds = {f["finding"] for f in rd(d + "/findings.csv")}
+        self.assertIn("unknown_in_statement", kinds)
+        self.assertIn("delivered_not_paid", kinds)
+
+    def test_multi_group_refs_never_merge(self):
+        # cyber: "100-2001" and "555-2001" both keyed to "|2001". Every digit group is kept now.
+        d = tempfile.mkdtemp()
+        Path(d + "/o.csv").write_text("waybill,order_date,city,cod_amount,store_status\n100-2001,x,Cairo,100,delivered\n", encoding="utf-8")
+        Path(d + "/s.csv").write_text("shipment_no,status,collected,shipping_fee,cod_fee,net_transfer\n555-2001,delivered,100,35,1,64\n", encoding="utf-8")
+        self.assertEqual(run(d, d + "/o.csv", d + "/s.csv"), 0)
+        kinds = {f["finding"] for f in rd(d + "/findings.csv")}
+        self.assertIn("unknown_in_statement", kinds)
+        self.assertIn("delivered_not_paid", kinds)
+        self.assertEqual(cc.key("100-2001"), "100|2001")
+        self.assertEqual(cc.key("INV-1001"), cc.key("inv 1001"))
+
+    def test_same_key_different_spelling_is_flagged_ambiguous(self):
+        # two statement lines with different spellings of one key: flagged, not silently merged
+        d = tempfile.mkdtemp()
+        Path(d + "/o.csv").write_text("waybill,order_date,city,cod_amount,store_status\nBW12,x,Cairo,100,delivered\n", encoding="utf-8")
+        Path(d + "/s.csv").write_text("shipment_no,status,collected,shipping_fee,cod_fee,net_transfer\nBW12,delivered,100,35,1,64\nBW 12,delivered,100,35,1,64\n", encoding="utf-8")
+        self.assertEqual(run(d, d + "/o.csv", d + "/s.csv"), 0)
+        kinds = {f["finding"] for f in rd(d + "/findings.csv")}
+        self.assertIn("ambiguous_ref", kinds)
+
+    def test_output_never_overwrites_input(self):
+        d = tempfile.mkdtemp()
+        Path(d + "/o.csv").write_text("waybill,order_date,city,cod_amount,store_status\nAB12,x,Cairo,100,delivered\n", encoding="utf-8")
+        Path(d + "/s.csv").write_text("shipment_no,status,collected,shipping_fee,cod_fee,net_transfer\nAB12,delivered,100,35,1,64\n", encoding="utf-8")
+        os.link(d + "/o.csv", d + "/findings.csv")  # hard link attack on the output path
+        self.assertEqual(run(d, d + "/o.csv", d + "/s.csv"), 2)
+        self.assertEqual(Path(d + "/o.csv").read_text(encoding="utf-8"),
+                         "waybill,order_date,city,cod_amount,store_status\nAB12,x,Cairo,100,delivered\n")
+
+    def test_first_sheet_is_tab_order_not_filename_order(self):
+        d = tempfile.mkdtemp()
+        ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+        rel = 'xmlns="http://schemas.openxmlformats.org/package/2006/relationships"'
+        rid = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+        def sheet(rows_xml):
+            return f"<worksheet {ns}><sheetData>{rows_xml}</sheetData></worksheet>"
+        hdr = "".join(f'<c r="{c}1" t="inlineStr"><is><t>{v}</t></is></c>'
+                      for c, v in zip("ABCDEF", ["shipment_no", "status", "collected", "shipping_fee", "cod_fee", "net_transfer"]))
+        row = "".join(f'<c r="{c}2" t="inlineStr"><is><t>{v}</t></is></c>'
+                      for c, v in zip("ABCDEF", ["AB12", "delivered", "100", "35", "1", "64"]))
+        p = d + "/s.xlsx"
+        with zipfile.ZipFile(p, "w") as z:
+            z.writestr("xl/workbook.xml", f'<workbook {ns} {rid}><sheets>'
+                       '<sheet name="First" sheetId="1" r:id="rId1"/></sheets></workbook>')
+            z.writestr("xl/_rels/workbook.xml.rels", f'<Relationships {rel}>'
+                       '<Relationship Id="rId1" Target="worksheets/sheet2.xml"/></Relationships>')
+            z.writestr("xl/worksheets/sheet1.xml", sheet('<row r="1"><c r="A1" t="inlineStr"><is><t>WRONG</t></is></c></row>'))
+            z.writestr("xl/worksheets/sheet2.xml", sheet(f'<row r="1">{hdr}</row><row r="2">{row}</row>'))
+        Path(d + "/o.csv").write_text("waybill,order_date,city,cod_amount,store_status\nAB12,x,Cairo,100,delivered\n", encoding="utf-8")
+        self.assertEqual(run(d, d + "/o.csv", p), 0)
         self.assertEqual(rd(d + "/findings.csv"), [])
 
     def test_missing_column_clear_error(self):
@@ -288,8 +351,9 @@ class V011(unittest.TestCase):
             self.assertEqual(rc, 2, bad)
 
     def test_l5_float_ized_refs(self):
-        for ref in ("1001.0", "1001", "BW1001.0", "1,001"):
+        for ref in ("1001.0", "1001", "1,001"):
             self.assertEqual(cc.key(ref), "1001", ref)
+        self.assertEqual(cc.key("BW1001.0"), "bw|1001")  # letters are kept now
         self.assertEqual(cc.key("0"), "0")
         _, f, _ = case("1001,x,Cairo,100,delivered\n", "1001.0,delivered,100,35,1,64\n")
         self.assertEqual(f, [])

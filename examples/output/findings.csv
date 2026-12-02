@@ -1,0 +1,11 @@
+﻿finding,ref,order_row,order_total,order_status,statement_row,collected,courier_status,money_at_stake,detail
+delivered_not_paid,BW5101,62,900.00,delivered,,,,900.00,"store says delivered, no line in the courier statement"
+missing_from_statement,BW5102,63,700.00,shipped,,,,700.00,"store says sent (may still be in transit), no line in the courier statement"
+short_collection,BW5103,64,1000.00,delivered,62,850.00,delivered,150.00,"to collect 1000.00, courier collected 850.00"
+fee_above_rate,BW5104,65,600.00,delivered,63,600.00,delivered,20.00,"zone ""delta"": fee 70.00, contract rate 50"
+status_conflict,BW5105,66,1200.00,delivered,64,0.00,returned,1200.00,"store says delivered, courier says returned"
+return_fee_on_delivered,BW5105,66,1200.00,delivered,64,0.00,returned,22.50,return fee 22.50 charged on an order the store shows as delivered
+duplicate_line,BW5106,67,500.00,delivered,65,500.00,delivered,,"2 statement lines for one shipment (rows 65, 66)"
+net_mismatch,BW5107,68,800.00,delivered,67,800.00,delivered,17.00,"collected 800.00 - fees 43.00 = 757.00, statement net 740.00"
+over_collection,BW5108,69,400.00,delivered,68,460.00,delivered,60.00,"to collect 400.00, courier collected 460.00"
+unknown_in_statement,BW5999,,,,69,300.00,delivered,,shipment is not in your orders file

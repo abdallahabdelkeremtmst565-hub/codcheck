@@ -1,0 +1,536 @@
+#!/usr/bin/env python3
+"""codcheck: check a courier cash-on-delivery statement against your store orders.
+Standard library only.
+
+  codcheck.py recon --orders O --statement S --map MAP.json [--rates RATES.json] --out DIR
+
+It lists rows to look at and the money involved. It does not decide who is right and
+it changes nothing anywhere. Inputs: .csv or .xlsx (first sheet).
+"""
+import argparse, contextlib, csv, io, json, os, re, sys, zipfile
+import xml.etree.ElementTree as ET
+from decimal import Decimal, InvalidOperation
+
+__version__ = "0.1.4"
+ROW = "\x00row"  # row-number key: a header cannot contain NUL, so no user column can collide
+AR = str.maketrans("٠١٢٣٤٥٦٧٨٩٫٬", "0123456789.,")
+NS = {"m": "http://schemas.openxmlformats.org/spreadsheetml/2006/main"}
+
+
+class UserError(Exception):
+    pass
+
+
+def clip(v, n=200):
+    """Shorten an untrusted value for messages and finding details; flatten control characters."""
+    v = re.sub(r"[\x00-\x1f\x7f]+", " ", str(v))
+    return v if len(v) <= n else v[:n] + f"... ({len(v) - n} more characters)"
+
+
+# ---------- reading ----------
+# Limits. Tests and users can change them on the module (storecheck.MAX_ROWS = ...).
+MAX_FILE_MB = 50        # size of the file on disk
+MAX_PART_MB = 100       # decompressed size of any one part inside an .xlsx
+MAX_ROWS = 200000       # data rows per file
+MAX_CELLS = 5000000     # rows x columns
+MAX_COLS = 1000
+MAX_SHARED_STRINGS = 1000000
+
+
+def _limit(n_mb):
+    return int(n_mb * 1024 * 1024)
+
+
+class _Capped:
+    """File-like wrapper that refuses to hand out more than `cap` bytes."""
+
+    def __init__(self, f, cap, label):
+        self.f, self.left, self.label, self.tail = f, cap, label, b""
+
+    def read(self, n=-1):
+        data = self.f.read(65536 if n is None or n < 0 else min(n, 65536))
+        window = self.tail + data
+        if b"<!DOCTYPE" in window or b"<!ENTITY" in window:
+            raise UserError(f"{self.label}: contains a DOCTYPE/entity declaration, refusing to read it")
+        self.tail = window[-16:]
+        self.left -= len(data)
+        if self.left < 0:
+            raise UserError(f"{self.label}: more than {MAX_PART_MB} MB after unzipping, refusing to read it")
+        return data
+
+    def close(self):
+        self.f.close()
+
+
+def _col(ref):
+    m = re.match(r"[A-Z]+", ref or "")
+    if not m or len(m.group(0)) > 3:
+        raise ValueError("bad cell reference")
+    n = 0
+    for ch in m.group(0):
+        n = n * 26 + ord(ch) - 64
+    return n - 1
+
+
+def _xml_stream(z, name, path):
+    info = z.getinfo(name)
+    if info.file_size > _limit(MAX_PART_MB):
+        raise UserError(f"{path}: part {name} is {info.file_size // 1048576} MB after unzipping (limit {MAX_PART_MB} MB)")
+    with z.open(name) as head:  # quick refusal; the stream wrapper checks every byte as well
+        if b"<!DOCTYPE" in head.read(65536):
+            raise UserError(f"{path}: part {name} contains a DOCTYPE declaration, refusing to read it")
+    return _Capped(z.open(name), _limit(MAX_PART_MB), f"{path}:{name}")
+
+
+def iter_xlsx(path):
+    """Yield rows (lists of str) from the first sheet, with size caps and clean errors."""
+    try:
+        z = zipfile.ZipFile(path)
+    except (zipfile.BadZipFile, OSError):
+        raise UserError(f"{path}: not a valid .xlsx file")
+    try:
+        with z:
+            names = z.namelist()
+            ss = []
+            if "xl/sharedStrings.xml" in names:
+                cur = None
+                with contextlib.closing(_xml_stream(z, "xl/sharedStrings.xml", path)) as src:
+                    for ev, el in ET.iterparse(src, events=("start", "end")):
+                        if ev == "start" and el.tag == "{%s}si" % NS["m"]:
+                            cur = []
+                        elif ev == "end" and el.tag == "{%s}t" % NS["m"] and cur is not None:
+                            cur.append(el.text or "")
+                        elif ev == "end" and el.tag == "{%s}si" % NS["m"]:
+                            ss.append("".join(cur or []))
+                            cur = None
+                            el.clear()
+                            if len(ss) > MAX_SHARED_STRINGS:
+                                raise UserError(f"{path}: more than {MAX_SHARED_STRINGS} shared strings")
+            sheets = sorted(n for n in names if re.match(r"xl/worksheets/sheet\d+\.xml$", n))
+            if not sheets:
+                raise UserError(f"{path}: no worksheet found")
+            with contextlib.closing(_xml_stream(z, sheets[0], path)) as src:
+                for ev, r in ET.iterparse(src, events=("end",)):
+                    if r.tag != "{%s}row" % NS["m"]:
+                        continue
+                    row, pos = [], 0
+                    for c in r.findall("m:c", NS):
+                        i = _col(c.get("r")) if c.get("r") else pos
+                        if i >= MAX_COLS:
+                            raise UserError(f"{path}: more than {MAX_COLS} columns")
+                        row.extend([""] * (i - len(row)))
+                        t, v = c.get("t"), c.find("m:v", NS)
+                        if t == "inlineStr":
+                            val = "".join(x.text or "" for x in c.iter("{%s}t" % NS["m"]))
+                        elif v is None:
+                            val = ""
+                        elif t == "s":
+                            idx = int(v.text)
+                            if idx < 0 or idx >= len(ss):
+                                raise ValueError("shared string index out of range")
+                            val = ss[idx]
+                        else:
+                            val = v.text or ""
+                        if i < len(row):
+                            row[i] = val
+                        else:
+                            row.append(val)
+                        pos = i + 1
+                    r.clear()
+                    yield row
+    except UserError:
+        raise
+    except (ET.ParseError, ValueError, KeyError, IndexError, TypeError, AttributeError,
+            zipfile.BadZipFile, NotImplementedError, RuntimeError, OSError) as e:
+        raise UserError(f"{clip(path)}: damaged or unsupported .xlsx ({type(e).__name__}: {clip(e)})")
+
+
+def _sniff_encoding(path):
+    with open(path, "rb") as f:
+        head = f.read(65536)
+    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return ["utf-16"]
+    if b"\x00" in head:
+        raise UserError(f"{path}: looks like a binary or UTF-16 file without a BOM. Save it as CSV UTF-8 and try again")
+    import codecs
+    dec = codecs.getincrementaldecoder("utf-8-sig")()
+    try:
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                dec.decode(chunk)
+            dec.decode(b"", final=True)
+        return ["utf-8-sig"]
+    except UnicodeDecodeError:
+        return ["cp1256"]
+
+
+def iter_csv(path):
+    encs = _sniff_encoding(path)
+    for k, enc in enumerate(encs):
+        try:
+            with open(path, "r", encoding=enc, errors="strict", newline="") as f:
+                sample = f.read(4096)
+                f.seek(0)
+                try:
+                    dialect = csv.Sniffer().sniff(sample, delimiters=",;\t")
+                except csv.Error:
+                    dialect = csv.excel
+                for row in csv.reader(f, dialect):
+                    yield row
+                return
+        except UnicodeDecodeError:
+            if k == len(encs) - 1:
+                raise UserError(f"{path}: cannot decode the file text")
+            continue
+        except csv.Error as e:
+            raise UserError(f"{clip(path)}: CSV problem ({clip(e)})")
+
+
+def iter_rows(path):
+    if not os.path.exists(path):
+        raise UserError(f"file not found: {path}")
+    if os.path.getsize(path) > _limit(MAX_FILE_MB):
+        raise UserError(f"{path}: file is larger than {MAX_FILE_MB} MB, split it first")
+    return iter_xlsx(path) if path.lower().endswith(".xlsx") else iter_csv(path)
+
+
+def read_table(path):
+    """Return (header, list of dict rows). Row numbers count the rows that have data, header = row 1. Empty rows are skipped, so a number can be lower than the Excel row."""
+    header, out, cells, seen = None, [], 0, 0
+    # A cp1256 retry restarts the generator, so collect afresh each time it is created.
+    for r in iter_rows(path):
+        if not any(c.strip() for c in r):
+            continue
+        if header is None:
+            header = [h.strip() for h in r]
+            if len(header) > MAX_COLS:
+                raise UserError(f"{path}: more than {MAX_COLS} columns")
+            if header.count("") > 1:
+                raise UserError(f"{clip(path)}: more than one column has no name in the header; name them so no data is lost")
+            names = [h for h in header if h]
+            dup = sorted({h for h in names if names.count(h) > 1})
+            if dup:
+                raise UserError(f"{clip(path)}: the column name \"{clip(dup[0], 80)}\" appears more than once; rename one so no data is lost")
+            seen = 1
+            continue
+        seen += 1
+        if len(out) >= MAX_ROWS:
+            raise UserError(f"{path}: more than {MAX_ROWS} rows, split the file")
+        cells += len(header)
+        if cells > MAX_CELLS:
+            raise UserError(f"{path}: more than {MAX_CELLS} cells, split the file")
+        r = list(r) + [""] * (len(header) - len(r))
+        d = dict(zip(header, (c.strip() for c in r)))
+        d["\x00row"] = seen
+        out.append(d)
+    if header is None:
+        raise UserError(f"{path}: file is empty")
+    return header, out
+
+
+def read_header(path):
+    for r in iter_rows(path):
+        if any(c.strip() for c in r):
+            return [h.strip() for h in r]
+    raise UserError(f"{path}: file is empty")
+
+
+def load_map(path):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            m = json.load(f)
+    except (OSError, ValueError) as e:
+        raise UserError(f"cannot read map file {clip(path)}: {clip(e)}")
+    if not isinstance(m, dict):
+        raise UserError(f"map file {path}: top level must be a JSON object")
+    return m
+
+
+def map_get(m, path, *keys, kind=dict):
+    """Fetch m[k1][k2]... with a clear error. Checks the final type."""
+    cur = m
+    for k in keys:
+        if not isinstance(cur, dict) or k not in cur:
+            raise UserError(f'map file {path}: missing key "{"/".join(keys)}"')
+        cur = cur[k]
+    if not isinstance(cur, kind):
+        raise UserError(f'map file {path}: "{"/".join(keys)}" must be a {kind.__name__}')
+    return cur
+
+
+def need(header, name, what, path):
+    if name not in header:
+        raise UserError(f'{clip(path)}: column "{clip(name, 80)}" ({what}) not found. Columns present: {clip(", ".join(header), 400)}')
+
+
+# ---------- value helpers ----------
+def num(s):
+    """Parse a money-like string. Returns Decimal or None.
+    "(500)" is negative; the Unicode minus (U+2212) and dashes are read as "-"."""
+    if s is None:
+        return None
+    s = str(s).translate(AR).strip()
+    s = s.replace("\u2212", "-").replace("\u2012", "-").replace("\u2013", "-").replace("\u2014", "-")
+    neg = bool(re.match(r"^[^\d()]*\(.*\)[^\d()]*$", s))
+    s = re.sub(r"[^\d.,\-]", "", s)
+    if not s or s in "-.,":
+        return None
+    if "," in s and "." in s:
+        s = s.replace(",", "") if s.rfind(".") > s.rfind(",") else s.replace(".", "").replace(",", ".")
+    elif "," in s:
+        s = s.replace(",", ".") if re.search(r",\d{1,2}$", s) else s.replace(",", "")
+    try:
+        v = Decimal(s)
+    except InvalidOperation:
+        return None
+    if not v.is_finite():
+        return None
+    return -abs(v) if neg else v
+
+
+def key(s):
+    """Normalise an order reference: Arabic digits to ASCII, drop prefix text and leading zeros.
+    A reference that is just one number ("1001", "1001.0", "1,001") is used whole."""
+    s = str(s).translate(AR).strip()
+    if re.fullmatch(r"\d[\d,]*(\.0+)?", s):
+        return s.split(".")[0].replace(",", "").lstrip("0") or "0"
+    s = re.sub(r"\.0+$", "", s)  # float-ized reference such as "INV-1001.0"
+    m = re.findall(r"\d+", s)
+    return m[-1].lstrip("0") or "0" if m else s.lower()
+
+
+SAFE_CELLS = True  # --raw turns this off
+_NUMLIKE = re.compile(r"^[-+]?[\d.,]+$")
+
+
+def safe_cell(v):
+    """Stop spreadsheets from running a cell as a formula: prefix an apostrophe when
+    it starts with = + - @ (or tab / CR) and is not a plain number."""
+    if isinstance(v, str) and v and v[0] in "=+-@\t\r" and not _NUMLIKE.match(v.translate(AR)):
+        return "'" + v
+    return v
+
+
+def write_csv(path, header, rows):
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.DictWriter(f, fieldnames=header, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: (safe_cell(v) if SAFE_CELLS else v) for k, v in r.items()})
+
+
+# ---------- recon ----------
+KINDS = ["missing_reference", "duplicate_order", "cancelled_but_collected", "delivered_not_paid", "missing_from_statement", "unknown_in_statement", "short_collection",
+         "over_collection", "fee_above_rate", "return_fee_on_delivered", "status_conflict",
+         "duplicate_line", "net_mismatch", "unreadable_amount"]
+D0 = Decimal("0")
+
+
+def _words(lst):
+    return {str(x).strip().lower() for x in lst}
+
+
+def _get(row, col):
+    return row.get(col, "") if col else ""
+
+
+def recon(a):
+    m = load_map(a.map)
+    oc = map_get(m, a.map, "orders")
+    sc_ = map_get(m, a.map, "statement")
+    for f in ("id", "total"):
+        map_get(m, a.map, "orders", f, kind=str)
+    for f in ("ref", "collected"):
+        map_get(m, a.map, "statement", f, kind=str)
+    for blk, names in (("orders", ("status", "zone")), ("statement", ("status", "shipping_fee", "cod_fee", "net"))):
+        for n in names:
+            if n in m[blk]:
+                map_get(m, a.map, blk, n, kind=str)
+    try:
+        tol = Decimal(str(m.get("tolerance", "0.01")))
+        if not tol.is_finite() or tol < 0:
+            raise InvalidOperation
+    except InvalidOperation:
+        raise UserError(f'map file {a.map}: "tolerance" must be a number like 0.01')
+    for k in ("sent_statuses", "delivered_statuses", "returned_statuses", "cancelled_statuses"):
+        if k in m:
+            map_get(m, a.map, k, kind=list)
+    store_sent = _words(m.get("sent_statuses", ["shipped", "delivered", "تم الشحن", "تم التسليم"]))
+    store_deliv = _words(m.get("store_delivered_statuses", m.get("delivered_statuses", ["delivered", "تم التسليم"])))
+    store_cancel = _words(m.get("cancelled_statuses", ["cancelled", "ملغي"]))
+    c_deliv = _words(m.get("delivered_statuses", ["delivered", "تم التسليم"]))
+    c_ret = _words(m.get("returned_statuses", ["returned", "return", "مرتجع"]))
+    rates = {}
+    if getattr(a, "rates", None):
+        rates = map_get(load_map(a.rates), a.rates, "shipping_fee_by_zone")
+        try:
+            rates = {str(k).strip().lower(): Decimal(str(v)) for k, v in rates.items()}
+        except InvalidOperation:
+            raise UserError(f"rates file {a.rates}: every fee must be a number")
+        for z, v in rates.items():
+            if not v.is_finite() or v < 0:
+                raise UserError(f'rates file {a.rates}: fee for zone "{clip(z, 60)}" must be a number of zero or more')
+
+    oh, orders = read_table(a.orders)
+    sh, lines = read_table(a.statement)
+    need(oh, oc["id"], "order id or waybill number", a.orders)
+    need(oh, oc["total"], "amount to collect", a.orders)
+    need(sh, sc_["ref"], "waybill or order reference", a.statement)
+    need(sh, sc_["collected"], "amount collected", a.statement)
+    for blk, hdr, path in ((oc, oh, a.orders), (sc_, sh, a.statement)):
+        for n in ("status", "zone", "shipping_fee", "cod_fee", "net"):
+            if n in blk:
+                need(hdr, blk[n], n, path)
+
+    F = []
+    notes = {}
+    by_order, dup_orders, by_line = {}, [], {}
+    for o in orders:
+        if not o[oc["id"]].strip():
+            dup_orders.append(("missing_reference", o, None, "order has no id or waybill number, it cannot be matched"))
+            continue
+        k = key(o[oc["id"]])
+        if k in by_order:
+            dup_orders.append(("duplicate_order", o, None, f"same id as order row {by_order[k][ROW]}, this row was not checked"))
+        else:
+            by_order[k] = o
+    for ln in lines:
+        if not ln[sc_["ref"]].strip():
+            dup_orders.append(("missing_reference", None, ln, "statement line has no shipment reference, it cannot be matched"))
+            continue
+        by_line.setdefault(key(ln[sc_["ref"]]), []).append(ln)
+
+    def add(kind, o, ln, detail, amount=D0):
+        F.append({
+            "finding": kind,
+            "ref": clip(o[oc["id"]] if o else ln[sc_["ref"]], 80),
+            "order_row": o["\x00row"] if o else "",
+            "order_total": clip(o[oc["total"]], 80) if o else "",
+            "order_status": clip(_get(o, oc.get("status")), 80) if o else "",
+            "statement_row": ln["\x00row"] if ln else "",
+            "collected": clip(ln[sc_["collected"]], 80) if ln else "",
+            "courier_status": clip(_get(ln, sc_.get("status")), 80) if ln else "",
+            "money_at_stake": f"{amount:.2f}" if amount else "",
+            "detail": clip(detail, 400),
+        })
+
+    def stat(ln):
+        return _get(ln, sc_.get("status")).strip().lower()
+
+    for kind, o, ln, d in dup_orders:
+        add(kind, o, ln, d)
+    for k, o in by_order.items():
+        st = _get(o, oc.get("status")).strip().lower()
+        got = by_line.get(k, [])
+        if st in store_cancel:
+            for ln in got:
+                c = num(ln[sc_["collected"]])
+                if c is not None and c > 0:
+                    add("cancelled_but_collected", o, ln, f"order is cancelled in the store but the courier collected {c}", c)
+            continue
+        ot = num(o[oc["total"]])
+        if ot is None:
+            add("unreadable_amount", o, None, f'order amount "{clip(o[oc["total"]])}" is not a number')
+        if not got:
+            if st in store_sent or st in store_deliv:
+                add("delivered_not_paid" if st in store_deliv else "missing_from_statement", o, None,
+                    "store says " + ("delivered" if st in store_deliv else "sent (may still be in transit)") + ", no line in the courier statement",
+                    ot or D0)
+            continue
+        if len(got) > 1:
+            add("duplicate_line", o, got[0], f"{len(got)} statement lines for one shipment (rows "
+                + ", ".join(str(g["\x00row"]) for g in got) + ")")
+        for ln in got[:1]:
+            cs = stat(ln)
+            col = num(ln[sc_["collected"]])
+            if col is None:
+                add("unreadable_amount", o, ln, f'collected "{clip(ln[sc_["collected"]])}" is not a number')
+                continue
+            if cs in c_ret and st in store_deliv:
+                add("status_conflict", o, ln, "store says delivered, courier says returned", ot or D0)
+            elif cs in c_deliv and st not in store_deliv and st:
+                add("status_conflict", o, ln, f'courier says delivered, store status is "{clip(st, 60)}"')
+            if cs in c_deliv and ot is not None:
+                if col < ot - tol:
+                    add("short_collection", o, ln, f"to collect {ot}, courier collected {col}", ot - col)
+                elif col > ot + tol:
+                    add("over_collection", o, ln, f"to collect {ot}, courier collected {col}", col - ot)
+            fee_raw = _get(ln, sc_.get("shipping_fee")).strip()
+            fee = num(fee_raw) if fee_raw else None
+            if fee_raw and fee is None:
+                add("unreadable_amount", o, ln, f'shipping fee "{clip(fee_raw)}" is not a number')
+            if cs in c_ret and fee and st in store_deliv:
+                add("return_fee_on_delivered", o, ln, f"return fee {fee} charged on an order the store shows as delivered", fee)
+            if rates and fee is not None and oc.get("zone"):
+                z = _get(o, oc["zone"]).strip().lower()
+                if z not in rates:
+                    notes[z] = notes.get(z, 0) + 1
+                elif fee > rates[z] + tol:
+                    add("fee_above_rate", o, ln, f'zone "{clip(z, 60)}": fee {fee}, contract rate {rates[z]}', fee - rates[z])
+            if sc_.get("net") and sc_.get("shipping_fee"):
+                net = num(ln[sc_["net"]])
+                cod_raw = _get(ln, sc_.get("cod_fee")).strip() if sc_.get("cod_fee") else ""
+                cod = num(cod_raw) if cod_raw else D0
+                if cod is None:
+                    add("unreadable_amount", o, ln, f'cod fee "{clip(cod_raw)}" is not a number, net check skipped')
+                elif net is not None and fee is not None and cs in c_deliv and abs(net - (col - fee - cod)) > tol:
+                    add("net_mismatch", o, ln, f"collected {col} - fees {fee + cod} = {col - fee - cod}, statement net {net}",
+                        abs(net - (col - fee - cod)))
+    for k, lst in by_line.items():
+        if k not in by_order:
+            for ln in lst[:1]:
+                add("unknown_in_statement", None, ln, "shipment is not in your orders file")
+
+    os.makedirs(a.out, exist_ok=True)
+    H = ["finding", "ref", "order_row", "order_total", "order_status", "statement_row", "collected", "courier_status",
+         "money_at_stake", "detail"]
+    write_csv(os.path.join(a.out, "findings.csv"), H, F)
+    counts, money = {}, {}
+    for f in F:
+        counts[f["finding"]] = counts.get(f["finding"], 0) + 1
+        if f["money_at_stake"]:
+            money[f["finding"]] = money.get(f["finding"], D0) + Decimal(f["money_at_stake"])
+    lines_ = ["# COD statement check", "",
+              f"Orders read: {len(orders)}. Statement lines read: {len(lines)}. Findings: {len(F)}.", ""]
+    if not rates:
+        lines_ += ["Note: no rate card given, so fees were not compared with your contract.", ""]
+    lines_ += ["| finding | rows | money involved |", "|---|---|---|"]
+    for k in KINDS:
+        if k in counts:
+            lines_.append(f"| {k} | {counts[k]} | {money[k]:.2f} |" if k in money else f"| {k} | {counts[k]} | |")
+    if notes:
+        lines_ += ["", "Notes:"] + [f'- zone "{clip(z, 60)}" is not in the rate card ({n} shipments), fee not checked' for z, n in sorted(notes.items())]
+    lines_ += ["", "Money involved is the amount that may be owed to you or wrongly charged, per row. It is not added across",
+               "findings because one order can appear in more than one. Row numbers count rows that have data (header is row 1); empty rows are skipped, so a number can be lower than the Excel row.",
+               "This lists differences only. Check each row with the courier before claiming anything.", ""]
+    with open(os.path.join(a.out, "summary.md"), "w", encoding="utf-8") as f:
+        f.write("\n".join(lines_))
+    print("\n".join(lines_))
+    return F
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="codcheck", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--version", action="version", version=__version__)
+    sp = p.add_subparsers(dest="cmd", required=True)
+    r = sp.add_parser("recon")
+    r.add_argument("--orders", required=True); r.add_argument("--statement", required=True)
+    r.add_argument("--map", required=True); r.add_argument("--out", required=True)
+    r.add_argument("--rates", help="JSON file with the contract shipping fee per zone")
+    r.add_argument("--raw", action="store_true", help="do not prefix formula-like cells (default prefixes them with an apostrophe)")
+    a = p.parse_args(argv)
+    global SAFE_CELLS
+    SAFE_CELLS = not a.raw
+    try:
+        recon(a)
+    except (KeyError, TypeError, AttributeError, ValueError) as e:
+        print(f"error: unexpected problem with the input or map file ({type(e).__name__}: {e})", file=sys.stderr)
+        return 2
+    except UserError as e:
+        print("error:", e, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
